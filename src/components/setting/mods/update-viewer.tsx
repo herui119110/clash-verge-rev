@@ -396,7 +396,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<UpdateViewerRef> }) {
             sx={{ whiteSpace: 'nowrap' }}
             onClick={() => {
               openUrlWithNotice(
-                `https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v${updateInfo?.version}`,
+                `https://github.com/herui119110/clash-verge-rev/releases/tag/v${updateInfo?.version}`,
               )
             }}
           >

@@ -1,81 +1,136 @@
-name: Development Test
+name: Publish Alpha
+run-name: Alpha ${{ inputs.version }}
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Alpha version (e.g. 2.6.1-alpha.1)'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes'
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-alpha
+  cancel-in-progress: false
+
 env:
-  TARGET: x86_64-pc-windows-msvc
-  TAG_NAME: deploytest
-  TAG_CHANNEL: DeployTest
+  VERSION: ${{ inputs.version }}
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
   HUSKY: 0
-concurrency:
-  group: '${{ github.workflow }} - ${{ github.head_ref || github.ref }}'
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  dev:
-    name: Windows x64
-    runs-on: windows-latest
+  validate:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+      - name: Check branch and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts-workflow/alpha.py check
 
-      - name: Install Rust Stable
-        uses: dtolnay/rust-toolchain@1.100.1
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
           prefix-key: 'v1-rust'
-          shared-key: 'rust-shared-stable-windows-latest-${{ env.TARGET }}'
+          shared-key: 'rust-shared-stable-${{ matrix.os }}-${{ matrix.target }}'
           workspaces: |
             . -> target
           cache-all-crates: true
           cache-workspace-crates: true
 
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxslt1.1 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
       - uses: pnpm/action-setup@v6
-        name: Install pnpm
         with:
           run_install: false
-
-      - name: Install Node
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '26.15.0'
           cache: 'pnpm'
 
-      - name: Pnpm install and check
+      - name: Prepare application
+        shell: bash
         run: |
-          pnpm i
-          pnpm run prebuild ${{ env.TARGET }}
+          pnpm install --frozen-lockfile
+          pnpm run prebuild "$TARGET"
+          pnpm release-version "$VERSION"
 
-      - name: Release ${{ env.TAG_CHANNEL }} Version
-        run: pnpm release-version ${{ env.TAG_NAME }}
-
-      - name: Add Rust Target
-        run: |
-          # Ensure cross target is installed for the pinned toolchain; fallback without explicit toolchain if needed
-          rustup target add ${{ env.TARGET }} --toolchain 1.100.1 || rustup target add ${{ env.TARGET }}
-          rustup target list --installed
-          echo "Rust target ${{ env.TARGET }} installed."
-
-      - name: Tauri build
-        uses: tauri-apps/tauri-action@v1
+      - name: Build and sign updater packages
+        shell: bash
         env:
-          NODE_OPTIONS: '--max_old_space_size=4096'
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tauriScript: pnpm
-          args: --target ${{ env.TARGET }} -b nsis --no-sign
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.ALPHA_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.ALPHA_SIGNING_PASSWORD }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export APPLE_SIGNING_IDENTITY=-
+          fi
+          pnpm run build --target "$TARGET" --bundles "${{ matrix.bundles }}"
 
-      - name: Upload Artifacts (Windows)
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          archive: false
-          path: target/${{ env.TARGET }}/release/bundle/nsis/*.exe
+          name: alpha-${{ matrix.target }}
           if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe*
+            target/${{ matrix.target }}/release/bundle/deb/*.deb*
+            target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz*
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: alpha-*
+          path: packages-alpha
+      - name: Verify signatures and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          python3 scripts-workflow/alpha.py publish
