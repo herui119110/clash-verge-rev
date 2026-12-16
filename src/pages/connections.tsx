@@ -161,7 +161,8 @@ const ConnectionsPage = () => {
         !hasSearch ||
         match(host || '') ||
         match(destinationIP || '') ||
-        match(process || '')
+        match(process || '') ||
+        conn.chains.some(match)
       )
     })
 
